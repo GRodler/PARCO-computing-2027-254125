@@ -1,15 +1,35 @@
 /*
  * Sequential implementation of the triangle counting algoritm
  */
-
 #include <stdio.h>
+#include <stdlib.h>
 
+
+/* The function here are aiming to achieve this specific operation framework
+ * load->clean->compress->count
+ */  
+//defining types 
+typedef struct {
+    int u;
+    int v;
+}Edge; 
+
+typedef struct{
+    int* col;
+    int* row_ptr;    
+}CSR; 
+
+//loading the file 
+int  read_edges(FILE* f,Edge* e);
+
+//Cleaning the Edges and building the CSR 
+Edge* clean_edges(Edge* e,const int* n);
+CSR* build_csr(Edge* e,const int* n); 
 
 //Counting triangles
 long long intersect(const int *a, int na, const int *b, int nb);
 long long count_triangles(int n, const int *row_ptr, const int *col);
 
-//load->clean->CSR->count triangles  
 
 int main(void){
     //sparse matrix representation using the compressed CSR
@@ -58,3 +78,12 @@ long long count_triangles(int n, const int *row_ptr, const int *col){
         return total;    
     }
  
+
+int read_edges(FILE* f,Edge* e){
+    int count_v;
+    int size = 10;
+    Edge* edges = malloc(size * sizeof(Edge));
+    
+
+}
+
