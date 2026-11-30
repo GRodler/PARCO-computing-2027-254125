@@ -1,0 +1,11 @@
+# Executables (add yours here if it has a different name)
+triangles
+*.out
+*.exe
+
+# Object files
+*.o
+
+# Vim swap files
+*.swp
+*.swo

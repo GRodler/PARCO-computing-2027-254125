@@ -16,7 +16,7 @@ int main(void){
     int row_ptr[7] = {0, 2, 4, 5, 7, 8, 8};
     int col[8]     = {1, 2, 2, 3, 3, 4, 5, 5};
     printf("In this dataset there are : \n");
-    printf("Triangles: %lld \n",count_triangles(8,row_ptr,col));
+    printf("Triangles: %lld \n",count_triangles(6,row_ptr,col));
     return 0;
 }
 
@@ -32,6 +32,8 @@ long long intersect(const int *a, int na, const int *b, int nb){
         }else if (a[i] == b [j]){
             count++;
             i++;
+            j++;
+        }else {
             j++;
         }
     }
