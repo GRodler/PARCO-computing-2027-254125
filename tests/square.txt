@@ -1,0 +1,6 @@
+# expected: 0
+# a 4-cycle: no triangles
+0 1
+1 2
+2 3
+3 0

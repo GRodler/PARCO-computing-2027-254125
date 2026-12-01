@@ -1,1 +1,5 @@
 In this file It will be put all the raw report before formatting in latek
+Abstract 
+
+-introduction of the framework load->clean->compress->count LCCC
+-Whre in this chain are the optimization best to do to speed up the process  

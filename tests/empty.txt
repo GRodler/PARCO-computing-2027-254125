@@ -1,0 +1,2 @@
+# expected: 0
+# no edges at all: must not crash, must report 0

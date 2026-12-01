@@ -1,0 +1,15 @@
+# expected: 1
+# One triangle 10-20-40, hidden behind everything clean_edges must handle:
+# non-contiguous IDs, duplicates in both directions, a self-loop,
+# '#' and '%' comments, a blank line and a malformed line.
+% a percent-style comment
+10 20
+20 10
+10 20
+
+20 40
+40 20
+20 20
+this line is malformed
+40 10
+10 40

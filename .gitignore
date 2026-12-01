@@ -9,3 +9,4 @@ triangles
 # Vim swap files
 *.swp
 *.swo
+triangles_debug
