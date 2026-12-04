@@ -78,7 +78,8 @@ test-par: $(PAR) $(PAR_DBG)
 #   make stats    dataset table + networkx check -> results/datasets.csv
 #   make bench    strong scaling, raw samples    -> results/raw_timings.csv
 #   make plots    summary.csv + fig_*.png from the raw samples
-.PHONY: stats bench plots
+#   make tune     tuning experiments E1-E4       -> results/tuning_*.csv, fig_tuning_*.png
+.PHONY: stats bench plots tune
 stats: $(BIN)
 	$(PYTHON) scripts/dataset_stats.py
 
@@ -87,6 +88,9 @@ bench: $(BIN) $(PAR)
 
 plots:
 	$(PYTHON) scripts/plots.py
+
+tune: $(BIN) $(PAR)
+	$(PYTHON) scripts/tune.py
 
 clean:
 	rm -f $(BIN) $(DBG) $(PAR) $(PAR_DBG)
