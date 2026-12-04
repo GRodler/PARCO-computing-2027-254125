@@ -1,7 +1,7 @@
 # PARCO Deliverable 1 - triangle counting
 #
-#   make          optimized build        -> ./triangles
-#   make debug    sanitizer build        -> ./triangles_debug
+#   make          optimized builds       -> ./triangles ./triangles_par
+#   make debug    sanitizer builds       -> ./triangles_debug ./triangles_par_debug
 #   make test     run tests/ on both builds
 #   make pytest   python suite (networkx oracle) on both builds
 #   make clean    remove the binaries
@@ -18,19 +18,30 @@ SRC = src/seq_triangles.c
 BIN = triangles
 DBG = triangles_debug
 
+# OpenMP version: same flags plus -fopenmp
+PAR_SRC = src/par_triangles.c
+PAR     = triangles_par
+PAR_DBG = triangles_par_debug
+
 .PHONY: all debug test pytest clean
 
 PYTHON = scripts/.venv/bin/python
 
-all: $(BIN)
+all: $(BIN) $(PAR)
 
 $(BIN): $(SRC)
 	$(CC) $(CFLAGS) $< -o $@
 
-debug: $(DBG)
+debug: $(DBG) $(PAR_DBG)
 
 $(DBG): $(SRC)
 	$(CC) $(DEBUG_FLAGS) $< -o $@
+
+$(PAR): $(PAR_SRC)
+	$(CC) $(CFLAGS) -fopenmp $< -o $@
+
+$(PAR_DBG): $(PAR_SRC)
+	$(CC) $(DEBUG_FLAGS) -fopenmp $< -o $@
 
 # Run the suite on the optimized build (catches -O2-only problems) and on
 # the sanitizer build (catches memory errors and undefined behaviour).
@@ -46,4 +57,4 @@ pytest: $(BIN) $(DBG)
 	$(PYTHON) tests/test_triangles.py ./$(BIN) ./$(DBG)
 
 clean:
-	rm -f $(BIN) $(DBG)
+	rm -f $(BIN) $(DBG) $(PAR) $(PAR_DBG)
