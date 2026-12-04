@@ -139,23 +139,36 @@ long long intersect(const int *a, int na, const int *b, int nb){
 }
 
 
+/* Parallel count (PCAM):
+ *  - Partitioning: one task = one vertex u, i.e. all intersections
+ *    N+(u) ∩ N+(v) for v in N+(u). Its cost, sum over v of
+ *    d+(u) + d+(v), varies a lot with the degree distribution.
+ *  - Communication: the CSR is read-only and shared by all threads, so
+ *    no locks are needed; the only write is the per-thread partial sum.
+ *  - Agglomeration: consecutive vertices are grouped into chunks by the
+ *    OpenMP schedule; the chunk size trades scheduling overhead
+ *    against load balance.
+ *  - Mapping: schedule(runtime), so the schedule and chunk size come from
+ *    OMP_SCHEDULE (e.g. "static", "dynamic,64", "guided") without
+ *    recompiling; reduction(+:total) gives each thread a private counter
+ *    that is summed once at the end (no atomics in the hot loop). */
 long long count_triangles(const CSR *g){
-        /*
-         * Count the total numbers of triangles in a graph
-         */
         const long *row_ptr = g->row_ptr;
         const int  *col     = g->col;
+        const int   n       = g->n;
         long long total = 0;
-        for(int u = 0 ; u < g->n ; u++){ // iterating over the vertices
-            for(long k = row_ptr[u]; k < row_ptr[u+1]; k++){ // iterating overedges
+        #pragma omp parallel for schedule(runtime) reduction(+:total)
+        for(int u = 0 ; u < n ; u++){ // iterating over the vertices
+            const int *nu = &col[row_ptr[u]];
+            const int  du = (int)(row_ptr[u+1]-row_ptr[u]);
+            for(long k = row_ptr[u]; k < row_ptr[u+1]; k++){ // iterating over edges
                 int v = col[k];
-                //counting the total number of triangles
+                //counting the triangles closed by edge (u, v)
                 //(a single degree is < n, so it fits in an int)
-                total +=
-                    intersect(&col[row_ptr[u]],(int)(row_ptr[u+1]-row_ptr[u]),
-                              &col[row_ptr[v]],(int)(row_ptr[v+1]-row_ptr[v]));
+                total += intersect(nu, du,
+                                   &col[row_ptr[v]],(int)(row_ptr[v+1]-row_ptr[v]));
             }
-            }
+        }
         return total;
     }
  
