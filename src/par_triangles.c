@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <sys/types.h>
 #include <time.h>                 // clock_gettime, CLOCK_MONOTONIC (POSIX)
+#include <unistd.h>               // getopt
 #include <omp.h>
 
 /* The function here are aiming to achieve this specific operation framework
@@ -42,35 +43,82 @@ int build_csr(const Edge *e, long m, int n, CSR *g);
 void free_csr(CSR *g);
 
 //Counting triangles
+static int cmp_double(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a > b) - (a < b);
+}
+
+/* The schedule set by OMP_SCHEDULE (or the default), e.g. "dynamic,64".
+ * Printed so every measurement records its own configuration. */
+static const char *schedule_name(void)
+{
+    static char buf[64];
+    omp_sched_t kind;
+    int chunk;
+    omp_get_schedule(&kind, &chunk);
+    const char *name;
+    switch (kind & ~omp_sched_monotonic) {
+    case omp_sched_static:  name = "static";  break;
+    case omp_sched_dynamic: name = "dynamic"; break;
+    case omp_sched_guided:  name = "guided";  break;
+    case omp_sched_auto:    name = "auto";    break;
+    default:                name = "other";   break;
+    }
+    snprintf(buf, sizeof buf, "%s,%d", name, chunk);
+    return buf;
+}
+
 long long intersect(const int *a, int na, const int *b, int nb);
 long long count_triangles(const CSR *g);
 
 
 //Timing
 static double now_sec(void);
+static int cmp_double(const void *pa, const void *pb);
+static const char *schedule_name(void);
+
+#define MAX_RUNS 1000
 
 /* Pipeline: load -> clean -> compress (CSR) -> count.
  * Preprocessing time covers load + clean + CSR; counting time covers
- * count_triangles only. */
+ * count_triangles only.
+ *
+ * usage: triangles_par [-w warmups] [-r runs] <edge_list_file>
+ *   -w  untimed warm-up counts before measuring (default 0)
+ *   -r  timed counts (default 1); "counting time" is their median and
+ *       every sample is printed on the "counting runs" line
+ * Threads and schedule come from OMP_NUM_THREADS and OMP_SCHEDULE. */
 int main(int argc, char *argv[]){
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <edge_list_file>\n", argv[0]);
+    int warmups = 0, runs = 1, opt;
+    while ((opt = getopt(argc, argv, "w:r:")) != -1) {
+        switch (opt) {
+        case 'w': warmups = atoi(optarg); break;
+        case 'r': runs = atoi(optarg); break;
+        default:  goto usage;
+        }
+    }
+    if (optind != argc - 1 || warmups < 0 || runs < 1 || runs > MAX_RUNS) {
+usage:
+        fprintf(stderr, "usage: %s [-w warmups] [-r runs] <edge_list_file>\n",
+                argv[0]);
         return EXIT_FAILURE;
     }
+    const char *path = argv[optind];
 
     double t0 = now_sec();
 
     /* load */
-    FILE *f = fopen(argv[1], "r");
+    FILE *f = fopen(path, "r");
     if (f == NULL) {
-        perror(argv[1]);
+        perror(path);
         return EXIT_FAILURE;
     }
     long num_edges;
     Edge *edges = read_edges(f, &num_edges);
     fclose(f);
     if (edges == NULL) {
-        fprintf(stderr, "error: could not read edges from %s\n", argv[1]);
+        fprintf(stderr, "error: could not read edges from %s\n", path);
         return EXIT_FAILURE;
     }
 
@@ -94,16 +142,39 @@ int main(int argc, char *argv[]){
 
     double t1 = now_sec();
 
-    /* count */
-    long long triangles = count_triangles(&g);
-
-    double t2 = now_sec();
+    /* count: warm-up (caches, page faults, thread pool start-up) and
+     * then the timed runs. Every run must give the same exact count. */
+    long long triangles = -1;
+    double samples[MAX_RUNS];
+    for (int i = 0; i < warmups + runs; i++) {
+        double s0 = now_sec();
+        long long t = count_triangles(&g);
+        double s1 = now_sec();
+        if (triangles >= 0 && t != triangles) {
+            fprintf(stderr, "error: run %d counted %lld, expected %lld\n",
+                    i, t, triangles);
+            free_csr(&g);
+            return EXIT_FAILURE;
+        }
+        triangles = t;
+        if (i >= warmups)
+            samples[i - warmups] = s1 - s0;
+    }
 
     printf("nodes: %d\n", g.n);
     printf("edges: %ld\n", g.m);
     printf("triangles: %lld\n", triangles);
+    printf("threads: %d\n", omp_get_max_threads());
+    printf("schedule: %s\n", schedule_name());
     printf("preprocessing time: %.6f s\n", t1 - t0);
-    printf("counting time: %.6f s\n", t2 - t1);
+    printf("counting runs:");
+    for (int i = 0; i < runs; i++)
+        printf(" %.6f", samples[i]);
+    printf("\n");
+    qsort(samples, (size_t)runs, sizeof *samples, cmp_double);
+    double median = runs % 2 ? samples[runs / 2]
+                             : 0.5 * (samples[runs / 2 - 1] + samples[runs / 2]);
+    printf("counting time: %.6f s\n", median);
 
     free_csr(&g);
     return EXIT_SUCCESS;
