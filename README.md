@@ -246,7 +246,7 @@ baseline with its extra preprocessing cost included (10 runs per config).
 | | `-l fast` (one fread + hand parser) | 1.2-1.35x alone; with radix 6.1-7.8x |
 | E2 counting | `-o degree` (low -> high degree) | 1.7-2.4x less counting time on 1 thread; static at 16 threads 3x faster on com-DBLP |
 | | `-k hybrid` (galloping when lengths differ > 16x) | 0-17% *slower*: lists are short, so the merge is already cheap (negative result) |
-| E3 chunk size | `dynamic,c`, c = 1..4096 | small chunks (4-64) best; 4096 up to 13x worse; degree order makes the schedule matter less |
+| E3 chunk size | `dynamic,c`, c = 1..4096, guided, static | best chunk 1-256 depending on graph; `dynamic,64` within 27% of the best (id order); 4096 up to 14x worse; `guided` is 2-5x off the best with id order but within 10% with degree order (no more front-loaded work for its big first chunk); cyclic `static,1` stays within 1.8x |
 | E4 end to end | fast + radix, 16 threads, `dynamic,64` | **6.8-7.8x** over the sequential baseline with id order; degree order 4.9-6.9x: its order time (37.6 ms on com-DBLP) exceeds the counting saved by one count (2.1 ms), so it only pays off after ~18 counts on the same graph |
 
 Recommended configuration for a single count:
