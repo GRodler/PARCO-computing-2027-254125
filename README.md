@@ -2,19 +2,24 @@ Year of study 2026/2027 Parco project
 
 # Exact triangle counting on undirected graphs
 
-Deliverable 1: a sequential C11 program that counts the exact number of
-triangles in an undirected graph read from a SNAP-style edge list. It will
-later be parallelized with OpenMP; this version is the sequential baseline.
+Deliverable 1: a C11 program that counts the exact number of triangles in
+an undirected graph read from a SNAP-style edge list. `src/seq_triangles.c`
+is the sequential baseline; `src/par_triangles.c` keeps the same file
+structure and parallelizes the counting phase with OpenMP, plus the tuning
+alternatives selectable from the command line.
 
 ## Build, run, test
 
 ```sh
-make                 # optimized build        -> ./triangles
-make debug           # ASan + UBSan build     -> ./triangles_debug
-make test            # run tests/ on both builds
+make                 # optimized builds       -> ./triangles ./triangles_par
+make debug           # ASan + UBSan builds    -> ./triangles_debug ./triangles_par_debug
+make test            # run tests/ on the sequential builds
+make pytest          # python suite (networkx oracle) on the sequential builds
+make test-par        # both suites on the OpenMP builds, 1..16 threads x 3 schedules
 make clean           # remove the binaries
 
 ./triangles <edge_list_file>
+OMP_NUM_THREADS=16 OMP_SCHEDULE=dynamic,64 ./triangles_par -w 1 -r 10 <edge_list_file>
 ```
 
 Example output:
@@ -27,8 +32,11 @@ preprocessing time: 0.000362 s
 counting time: 0.000001 s
 ```
 
-Requirements: a C11 compiler and a POSIX system (uses `getline` and
-`clock_gettime`). No external libraries.
+Requirements: a C11 compiler with OpenMP (tested with GCC 16.2, flags
+`-std=c11 -O2 -Wall -Wextra [-fopenmp]`) and a POSIX system (uses `getline`,
+`getopt` and `clock_gettime`). The Python scripts need the packages in
+`scripts/requirements.txt` (pandas, numpy, matplotlib, networkx) in
+`scripts/.venv`.
 
 ## The pipeline: load -> clean -> compress -> count
 
@@ -151,3 +159,67 @@ test passes only if the count matches and the program exits with 0.
 | `messy.txt`     | IDs 10/20/40, duplicates both ways, self-loop, comments, blank and malformed lines | 1 |
 | `empty.txt`     | no edges                                                  | 0        |
 
+
+### Python tests: `tests/test_triangles.py`
+
+Compares the program with networkx (`sum(nx.triangles(G).values()) // 3`) on
+19 graphs: the files above plus complete, cycle, wheel, star, grid, karate,
+Petersen, Erdős–Rényi, Barabási–Albert and power-law clustered graphs. Random
+graphs are written "messy" (IDs up to 10^7, both directions, duplicates,
+self-loops, comments), so cleaning is tested too. Nodes, edges and triangles
+must all match.
+
+```sh
+python tests/test_triangles.py ./triangles_par --threads 1,2,4,8,16 --args "-o degree"
+```
+
+## Parallel version: `src/par_triangles.c`
+
+Same stages, same functions, same contracts as the sequential file. Only
+`count_triangles` runs in parallel:
+
+```c
+#pragma omp parallel for schedule(runtime) reduction(+:total)
+for (int u = 0; u < n; u++)
+    for (long k = row_ptr[u]; k < row_ptr[u+1]; k++)
+        total += intersect(N+(u), N+(col[k]));
+```
+
+PCAM design:
+
+- **Partitioning**: one task is one vertex u (all intersections of its
+  forward edges); its cost, the sum of d+(u) + d+(v), is very irregular.
+- **Communication**: the CSR is read-only and shared; the only writes are the
+  per-thread partial sums.
+- **Agglomeration**: the schedule's chunk size groups consecutive vertices.
+- **Mapping**: `schedule(runtime)`, so `OMP_SCHEDULE` picks static / dynamic /
+  guided and the chunk without recompiling; `reduction(+:total)` avoids atomics.
+  Affinity used in all measurements: `OMP_PLACES=cores OMP_PROC_BIND=close`.
+
+Options (all printed back in the output, with the thread count and schedule):
+
+| Option | Values | Meaning |
+|--------|--------|---------|
+| `-w N` | default 0 | untimed warm-up counts |
+| `-r N` | default 1 | timed counts; all samples printed, median reported |
+| `-l`   | `getline` (default), `fast` | loader: getline+sscanf, or one fread + hand parser |
+| `-c`   | `qsort` (default), `radix` | cleaning: comparison sorts, or LSD radix sorts + dense ID table |
+| `-o`   | `id` (default), `degree` | orientation: u < v by ID, or low -> high degree |
+| `-k`   | `merge` (default), `hybrid` | intersection: merge, or galloping search when lengths differ > 16x |
+
+Defaults reproduce the sequential baseline exactly; every combination must
+return the same count (`make test-par`, and the Python suite with `--args`).
+
+## Benchmarking: `scripts/`
+
+```sh
+make stats    # results/datasets.csv: |V|, |E|, degree stats, triangles (+ networkx check)
+make bench    # results/raw_timings.csv: every timing sample, + raw_timings.json (machine, flags, git rev)
+make plots    # results/summary.csv (median, p90, speedup, efficiency) + results/fig_*.png
+make tune     # results/tuning_raw.csv, tuning_summary.csv, fig_tuning_*.png
+```
+
+Datasets (SNAP, put in `data/`): ca-HepTh, ego-Facebook (`facebook_combined.txt`),
+ca-CondMat, ca-AstroPh, com-DBLP. Each configuration runs 1 warm-up + 10
+timed counts; speedup is relative to the median of the *sequential* binary.
+Threads: 1, 2, 4, 6, 8, 12, 16 on an 8-core / 16-thread Ryzen 9 5900HX.
