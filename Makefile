@@ -3,6 +3,7 @@
 #   make          optimized build        -> ./triangles
 #   make debug    sanitizer build        -> ./triangles_debug
 #   make test     run tests/ on both builds
+#   make pytest   python suite (networkx oracle) on both builds
 #   make clean    remove the binaries
 #
 # _POSIX_C_SOURCE (for getline/clock_gettime) is defined at the top of
@@ -17,7 +18,9 @@ SRC = src/seq_triangles.c
 BIN = triangles
 DBG = triangles_debug
 
-.PHONY: all debug test clean
+.PHONY: all debug test pytest clean
+
+PYTHON = scripts/.venv/bin/python
 
 all: $(BIN)
 
@@ -37,6 +40,10 @@ test: $(BIN) $(DBG)
 	@echo "== tests on $(DBG) (address + undefined sanitizers) =="
 	@UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 	    ./tests/run_tests.sh ./$(DBG)
+
+# Random and structured graphs checked against networkx
+pytest: $(BIN) $(DBG)
+	$(PYTHON) tests/test_triangles.py ./$(BIN) ./$(DBG)
 
 clean:
 	rm -f $(BIN) $(DBG)
