@@ -4,6 +4,8 @@
 #   make debug    sanitizer builds       -> ./triangles_debug ./triangles_par_debug
 #   make test     run tests/ on both builds
 #   make pytest   python suite (networkx oracle) on both builds
+#   make test-par shell + python suites on the OpenMP builds,
+#                 1..16 threads and static/dynamic/guided schedules
 #   make clean    remove the binaries
 #
 # _POSIX_C_SOURCE (for getline/clock_gettime) is defined at the top of
@@ -23,7 +25,7 @@ PAR_SRC = src/par_triangles.c
 PAR     = triangles_par
 PAR_DBG = triangles_par_debug
 
-.PHONY: all debug test pytest clean
+.PHONY: all debug test pytest test-par clean
 
 PYTHON = scripts/.venv/bin/python
 
@@ -55,6 +57,22 @@ test: $(BIN) $(DBG)
 # Random and structured graphs checked against networkx
 pytest: $(BIN) $(DBG)
 	$(PYTHON) tests/test_triangles.py ./$(BIN) ./$(DBG)
+
+# Every thread count and schedule must give the same exact count
+THREADS   = 1,2,4,8,16
+SCHEDULES = static dynamic,64 guided
+# (each run's output is printed in full only if it fails)
+test-par: $(PAR) $(PAR_DBG)
+	@for s in $(SCHEDULES); do \
+	    for t in 1 2 4 8 16; do \
+	        out=$$(OMP_NUM_THREADS=$$t OMP_SCHEDULE=$$s ./tests/run_tests.sh ./$(PAR)) \
+	            || { echo "$$out"; exit 1; }; \
+	        echo "$(PAR) threads=$$t schedule=$$s: $$(echo "$$out" | tail -1)"; \
+	    done; \
+	    out=$$(OMP_SCHEDULE=$$s $(PYTHON) tests/test_triangles.py ./$(PAR) ./$(PAR_DBG) \
+	        --threads $(THREADS) 2>&1) || { echo "$$out"; exit 1; }; \
+	    echo "python suite schedule=$$s threads=$(THREADS): $$(echo "$$out" | tail -1)"; \
+	done
 
 clean:
 	rm -f $(BIN) $(DBG) $(PAR) $(PAR_DBG)
