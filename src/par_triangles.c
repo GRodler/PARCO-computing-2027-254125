@@ -55,8 +55,8 @@ static const char *schedule_name(void);
 #define MAX_RUNS 1000
 
 /* Pipeline: load -> clean -> compress (CSR) -> count.
- * Preprocessing time covers load + clean + CSR; counting time covers
- * count_triangles only.
+ * Preprocessing time covers load + clean + CSR (each stage is also
+ * printed on its own); counting time covers count_triangles only.
  *
  * usage: triangles_par [-w warmups] [-r runs] <edge_list_file>
  *   -w  untimed warm-up counts before measuring (default 0)
@@ -96,6 +96,8 @@ usage:
         return EXIT_FAILURE;
     }
 
+    double t_load = now_sec();
+
     /* clean */
     long m;
     int n;
@@ -104,6 +106,8 @@ usage:
         free(edges);
         return EXIT_FAILURE;
     }
+
+    double t_clean = now_sec();
 
     /* compress */
     CSR g;
@@ -141,6 +145,9 @@ usage:
     printf("threads: %d\n", omp_get_max_threads());
     printf("schedule: %s\n", schedule_name());
     printf("preprocessing time: %.6f s\n", t1 - t0);
+    printf("load time: %.6f s\n", t_load - t0);
+    printf("clean time: %.6f s\n", t_clean - t_load);
+    printf("csr time: %.6f s\n", t1 - t_clean);
     printf("counting runs:");
     for (int i = 0; i < runs; i++)
         printf(" %.6f", samples[i]);
