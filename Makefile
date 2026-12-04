@@ -74,5 +74,19 @@ test-par: $(PAR) $(PAR_DBG)
 	    echo "python suite schedule=$$s threads=$(THREADS): $$(echo "$$out" | tail -1)"; \
 	done
 
+# Benchmarks (needs the SNAP files in data/, see scripts/dataset_stats.py)
+#   make stats    dataset table + networkx check -> results/datasets.csv
+#   make bench    strong scaling, raw samples    -> results/raw_timings.csv
+#   make plots    summary.csv + fig_*.png from the raw samples
+.PHONY: stats bench plots
+stats: $(BIN)
+	$(PYTHON) scripts/dataset_stats.py
+
+bench: $(BIN) $(PAR)
+	$(PYTHON) scripts/bench.py
+
+plots:
+	$(PYTHON) scripts/plots.py
+
 clean:
 	rm -f $(BIN) $(DBG) $(PAR) $(PAR_DBG)
