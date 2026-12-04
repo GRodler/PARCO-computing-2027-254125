@@ -38,6 +38,7 @@ typedef struct{
 
 //loading the file 
 Edge*  read_edges(FILE* f,long* num_edges );
+Edge*  read_edges_fast(FILE* f,long* num_edges );
 
 //Cleaning the Edges and building the CSR 
 int clean_edges(Edge *e, long num_edges, long *m_out, int *n_out);
@@ -61,17 +62,19 @@ static const char *schedule_name(void);
  * Preprocessing time covers load + clean + CSR (each stage is also
  * printed on its own); counting time covers count_triangles only.
  *
- * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] <edge_list_file>
+ * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] <edge_list_file>
  *   -w  untimed warm-up counts before measuring (default 0)
  *   -r  timed counts (default 1); "counting time" is their median and
  *       every sample is printed on the "counting runs" line
  *   -c  cleaning variant: qsort (baseline) or radix (tuning)
+ *   -l  loading variant: getline (baseline) or fast (tuning)
  * Threads and schedule come from OMP_NUM_THREADS and OMP_SCHEDULE. */
 int main(int argc, char *argv[]){
     int warmups = 0, runs = 1, opt;
-    const char *clean_name = "qsort";
+    const char *clean_name = "qsort", *load_name = "getline";
+    Edge *(*load)(FILE *, long *) = read_edges;
     int (*clean)(Edge *, long, long *, int *) = clean_edges;
-    while ((opt = getopt(argc, argv, "w:r:c:")) != -1) {
+    while ((opt = getopt(argc, argv, "w:r:c:l:")) != -1) {
         switch (opt) {
         case 'w': warmups = atoi(optarg); break;
         case 'r': runs = atoi(optarg); break;
@@ -81,12 +84,18 @@ int main(int argc, char *argv[]){
             else goto usage;
             clean_name = optarg;
             break;
+        case 'l':
+            if (strcmp(optarg, "getline") == 0)   load = read_edges;
+            else if (strcmp(optarg, "fast") == 0) load = read_edges_fast;
+            else goto usage;
+            load_name = optarg;
+            break;
         default:  goto usage;
         }
     }
     if (optind != argc - 1 || warmups < 0 || runs < 1 || runs > MAX_RUNS) {
 usage:
-        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] <edge_list_file>\n",
+        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] <edge_list_file>\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -101,7 +110,7 @@ usage:
         return EXIT_FAILURE;
     }
     long num_edges;
-    Edge *edges = read_edges(f, &num_edges);
+    Edge *edges = load(f, &num_edges);
     fclose(f);
     if (edges == NULL) {
         fprintf(stderr, "error: could not read edges from %s\n", path);
@@ -156,6 +165,7 @@ usage:
     printf("triangles: %lld\n", triangles);
     printf("threads: %d\n", omp_get_max_threads());
     printf("schedule: %s\n", schedule_name());
+    printf("load: %s\n", load_name);
     printf("clean: %s\n", clean_name);
     printf("preprocessing time: %.6f s\n", t1 - t0);
     printf("load time: %.6f s\n", t_load - t0);
@@ -311,6 +321,82 @@ Edge *read_edges(FILE *f, long *num_edges)
     return edges;
 }
 
+
+/* Loading, fast variant (tuning: -l fast).
+ * Same accepted format and same result as read_edges, but the file is
+ * read with a single fread into one buffer and the two integers of each
+ * line are parsed by hand, instead of one getline + sscanf per line
+ * (sscanf re-parses its format string and handles locales on every
+ * call). Lines starting with '#' or '%', blank lines and lines without
+ * two integers are skipped, as before. */
+static int parse_int(const char **pp, const char *end, int *out)
+{
+    const char *p = *pp;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r'))
+        p++;
+    int neg = 0;
+    if (p < end && (*p == '-' || *p == '+'))
+        neg = (*p++ == '-');
+    if (p == end || *p < '0' || *p > '9')
+        return 0;
+    long long x = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        x = 10 * x + (*p++ - '0');
+        if (x > 2147483648LL)           /* does not fit an int */
+            return 0;
+    }
+    if (!neg && x > 2147483647LL)
+        return 0;
+    *out = (int)(neg ? -x : x);
+    *pp = p;
+    return 1;
+}
+
+Edge *read_edges_fast(FILE *f, long *num_edges)
+{
+    *num_edges = 0;
+    if (fseek(f, 0, SEEK_END) != 0)
+        return read_edges(f, num_edges);      /* not seekable: fall back */
+    long size = ftell(f);
+    rewind(f);
+    if (size < 0)
+        return NULL;
+
+    char *buf = malloc((size_t)size + 1);
+    if (buf == NULL)
+        return NULL;
+    if (fread(buf, 1, (size_t)size, f) != (size_t)size) {
+        free(buf);
+        return NULL;
+    }
+
+    /* every edge line holds at least 4 bytes ("0 1\n"): an upper bound
+     * on the number of edges, so no realloc is ever needed */
+    long capacity = size / 4 + 1;
+    Edge *edges = malloc((size_t)capacity * sizeof *edges);
+    if (edges == NULL) {
+        free(buf);
+        return NULL;
+    }
+
+    long count = 0;
+    const char *p = buf, *end = buf + size;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        if (eol == NULL)
+            eol = end;
+        Edge e;
+        const char *q = p;
+        if (*p != '#' && *p != '%' &&
+            parse_int(&q, eol, &e.u) && parse_int(&q, eol, &e.v) &&
+            count < capacity)
+            edges[count++] = e;
+        p = eol + 1;
+    }
+    free(buf);
+    *num_edges = count;
+    return edges;
+}
 
 /* ---------------------------------------------------------------------
  * Cleaning
