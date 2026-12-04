@@ -43,32 +43,6 @@ int build_csr(const Edge *e, long m, int n, CSR *g);
 void free_csr(CSR *g);
 
 //Counting triangles
-static int cmp_double(const void *pa, const void *pb)
-{
-    double a = *(const double *)pa, b = *(const double *)pb;
-    return (a > b) - (a < b);
-}
-
-/* The schedule set by OMP_SCHEDULE (or the default), e.g. "dynamic,64".
- * Printed so every measurement records its own configuration. */
-static const char *schedule_name(void)
-{
-    static char buf[64];
-    omp_sched_t kind;
-    int chunk;
-    omp_get_schedule(&kind, &chunk);
-    const char *name;
-    switch (kind & ~omp_sched_monotonic) {
-    case omp_sched_static:  name = "static";  break;
-    case omp_sched_dynamic: name = "dynamic"; break;
-    case omp_sched_guided:  name = "guided";  break;
-    case omp_sched_auto:    name = "auto";    break;
-    default:                name = "other";   break;
-    }
-    snprintf(buf, sizeof buf, "%s,%d", name, chunk);
-    return buf;
-}
-
 long long intersect(const int *a, int na, const int *b, int nb);
 long long count_triangles(const CSR *g);
 
@@ -187,6 +161,32 @@ static double now_sec(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int cmp_double(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a > b) - (a < b);
+}
+
+/* The schedule set by OMP_SCHEDULE (or the default), e.g. "dynamic,64".
+ * Printed so every measurement records its own configuration. */
+static const char *schedule_name(void)
+{
+    static char buf[64];
+    omp_sched_t kind;
+    int chunk;
+    omp_get_schedule(&kind, &chunk);
+    const char *name;
+    switch (kind & ~omp_sched_monotonic) {
+    case omp_sched_static:  name = "static";  break;
+    case omp_sched_dynamic: name = "dynamic"; break;
+    case omp_sched_guided:  name = "guided";  break;
+    case omp_sched_auto:    name = "auto";    break;
+    default:                name = "other";   break;
+    }
+    snprintf(buf, sizeof buf, "%s,%d", name, chunk);
+    return buf;
 }
 
 long long intersect(const int *a, int na, const int *b, int nb){
