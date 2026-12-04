@@ -46,7 +46,8 @@ def run_counter(binary, path, threads=None, extra_args=(), extra_env=None):
         env["OMP_NUM_THREADS"] = str(threads)
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.run([str(binary), str(path), *extra_args],
+    # options before the file: POSIX getopt stops at the first operand
+    proc = subprocess.run([str(binary), *extra_args, str(path)],
                           capture_output=True, text=True, env=env)
     out = {"status": proc.returncode, "stderr": proc.stderr.strip()}
     for line in proc.stdout.splitlines():
