@@ -9,6 +9,8 @@
 #define _POSIX_C_SOURCE 200809L   // needed for getline, must come first
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 #include <sys/types.h>
 #include <time.h>                 // clock_gettime, CLOCK_MONOTONIC (POSIX)
 #include <unistd.h>               // getopt
@@ -39,6 +41,7 @@ Edge*  read_edges(FILE* f,long* num_edges );
 
 //Cleaning the Edges and building the CSR 
 int clean_edges(Edge *e, long num_edges, long *m_out, int *n_out);
+int clean_edges_radix(Edge *e, long num_edges, long *m_out, int *n_out);
 int build_csr(const Edge *e, long m, int n, CSR *g);
 void free_csr(CSR *g);
 
@@ -58,23 +61,32 @@ static const char *schedule_name(void);
  * Preprocessing time covers load + clean + CSR (each stage is also
  * printed on its own); counting time covers count_triangles only.
  *
- * usage: triangles_par [-w warmups] [-r runs] <edge_list_file>
+ * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] <edge_list_file>
  *   -w  untimed warm-up counts before measuring (default 0)
  *   -r  timed counts (default 1); "counting time" is their median and
  *       every sample is printed on the "counting runs" line
+ *   -c  cleaning variant: qsort (baseline) or radix (tuning)
  * Threads and schedule come from OMP_NUM_THREADS and OMP_SCHEDULE. */
 int main(int argc, char *argv[]){
     int warmups = 0, runs = 1, opt;
-    while ((opt = getopt(argc, argv, "w:r:")) != -1) {
+    const char *clean_name = "qsort";
+    int (*clean)(Edge *, long, long *, int *) = clean_edges;
+    while ((opt = getopt(argc, argv, "w:r:c:")) != -1) {
         switch (opt) {
         case 'w': warmups = atoi(optarg); break;
         case 'r': runs = atoi(optarg); break;
+        case 'c':
+            if (strcmp(optarg, "qsort") == 0)      clean = clean_edges;
+            else if (strcmp(optarg, "radix") == 0) clean = clean_edges_radix;
+            else goto usage;
+            clean_name = optarg;
+            break;
         default:  goto usage;
         }
     }
     if (optind != argc - 1 || warmups < 0 || runs < 1 || runs > MAX_RUNS) {
 usage:
-        fprintf(stderr, "usage: %s [-w warmups] [-r runs] <edge_list_file>\n",
+        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] <edge_list_file>\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -101,7 +113,7 @@ usage:
     /* clean */
     long m;
     int n;
-    if (clean_edges(edges, num_edges, &m, &n) != 0) {
+    if (clean(edges, num_edges, &m, &n) != 0) {
         fprintf(stderr, "error: out of memory in clean_edges\n");
         free(edges);
         return EXIT_FAILURE;
@@ -144,6 +156,7 @@ usage:
     printf("triangles: %lld\n", triangles);
     printf("threads: %d\n", omp_get_max_threads());
     printf("schedule: %s\n", schedule_name());
+    printf("clean: %s\n", clean_name);
     printf("preprocessing time: %.6f s\n", t1 - t0);
     printf("load time: %.6f s\n", t_load - t0);
     printf("clean time: %.6f s\n", t_clean - t_load);
@@ -404,6 +417,155 @@ int clean_edges(Edge *e, long num_edges, long *m_out, int *n_out)
         if (k == 0 || e[i].u != e[k - 1].u || e[i].v != e[k - 1].v)
             e[k++] = e[i];
 
+    *m_out = k;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Cleaning, radix variant (tuning: -c radix)
+ *
+ * Same contract as clean_edges, but the two comparison sorts become
+ * LSD radix sorts on integer keys:
+ *   - an edge (u, v) is the 64-bit key (u << 32) | v, so sorting the
+ *     keys sorts by (u, v) and duplicates become equal neighbours;
+ *   - IDs are remapped with a dense table when the largest ID is
+ *     O(m) (the usual case for SNAP files), otherwise with radix sort +
+ *     binary search, so memory stays O(m) whatever the IDs are.
+ * Radix sort is O(k * m) for k digit passes, with no comparator calls
+ * and sequential memory access; passes whose digit is the same for every
+ * key are skipped.
+ * ------------------------------------------------------------------- */
+
+#define RADIX_BITS 11
+#define RADIX_SIZE (1u << RADIX_BITS)
+
+/* Sort a[0..n-1] (unsigned, only the low `bits` bits used) with tmp as
+ * scratch of the same size. Returns the array holding the result. */
+static uint64_t *radix_sort_u64(uint64_t *a, uint64_t *tmp, long n, int bits)
+{
+    static long count[RADIX_SIZE];
+    for (int shift = 0; shift < bits; shift += RADIX_BITS) {
+        memset(count, 0, sizeof count);
+        for (long i = 0; i < n; i++)
+            count[(a[i] >> shift) & (RADIX_SIZE - 1)]++;
+        /* every key has the same digit: this pass would not move anything */
+        if (n == 0 || count[(a[0] >> shift) & (RADIX_SIZE - 1)] == n)
+            continue;
+        long sum = 0;
+        for (unsigned d = 0; d < RADIX_SIZE; d++) {
+            long c = count[d];
+            count[d] = sum;
+            sum += c;
+        }
+        for (long i = 0; i < n; i++)
+            tmp[count[(a[i] >> shift) & (RADIX_SIZE - 1)]++] = a[i];
+        uint64_t *swap = a; a = tmp; tmp = swap;
+    }
+    return a;
+}
+
+static int bits_for(uint64_t max)
+{
+    int b = 1;
+    while (b < 64 && (max >> b) != 0)
+        b++;
+    return b;
+}
+
+int clean_edges_radix(Edge *e, long num_edges, long *m_out, int *n_out)
+{
+    long m = 0;
+    int min_id = 0, max_id = 0;
+
+    /* pass 1: drop self-loops and orient every edge so that u < v */
+    for (long i = 0; i < num_edges; i++) {
+        int u = e[i].u, v = e[i].v;
+        if (u == v)
+            continue;
+        if (u > v) { int t = u; u = v; v = t; }
+        if (m == 0 || u < min_id) min_id = u;
+        if (m == 0 || v > max_id) max_id = v;
+        e[m].u = u;
+        e[m].v = v;
+        m++;
+    }
+    *n_out = 0;
+    *m_out = 0;
+    if (m == 0)
+        return 0;
+
+    /* pass 2: compact IDs to 0..n-1, order preserving */
+    uint64_t range = (uint64_t)((int64_t)max_id - min_id) + 1;
+    int n = 0;
+    if (range <= 4 * (uint64_t)m + 1024) {
+        /* dense table: mark the IDs in use, then number them in order */
+        int *map = calloc(range, sizeof *map);
+        if (map == NULL)
+            return -1;
+        for (long i = 0; i < m; i++) {
+            map[e[i].u - min_id] = 1;
+            map[e[i].v - min_id] = 1;
+        }
+        for (uint64_t k = 0; k < range; k++)
+            map[k] = map[k] ? n++ : -1;
+        for (long i = 0; i < m; i++) {
+            e[i].u = map[e[i].u - min_id];
+            e[i].v = map[e[i].v - min_id];
+        }
+        free(map);
+    } else {
+        /* sparse IDs: radix sort all endpoints, unique, binary search */
+        uint64_t *ids = malloc(4 * (size_t)m * sizeof *ids);
+        if (ids == NULL)
+            return -1;
+        for (long i = 0; i < m; i++) {
+            ids[2 * i]     = (uint64_t)((int64_t)e[i].u - min_id);
+            ids[2 * i + 1] = (uint64_t)((int64_t)e[i].v - min_id);
+        }
+        uint64_t *s = radix_sort_u64(ids, ids + 2 * m, 2 * m, bits_for(range - 1));
+        for (long k = 0; k < 2 * m; k++)
+            if (n == 0 || s[k] != s[n - 1])
+                s[n++] = s[k];
+        for (long i = 0; i < m; i++) {
+            uint64_t key[2] = { (uint64_t)((int64_t)e[i].u - min_id),
+                                (uint64_t)((int64_t)e[i].v - min_id) };
+            int out[2];
+            for (int j = 0; j < 2; j++) {
+                long lo = 0, hi = n;
+                while (lo < hi) {
+                    long mid = (lo + hi) / 2;
+                    if (s[mid] < key[j]) lo = mid + 1; else hi = mid;
+                }
+                out[j] = (int)lo;
+            }
+            e[i].u = out[0];
+            e[i].v = out[1];
+        }
+        free(ids);
+    }
+
+    /* pass 3: radix sort the (u, v) keys; pass 4: drop duplicates */
+    uint64_t *keys = malloc(2 * (size_t)m * sizeof *keys);
+    if (keys == NULL)
+        return -1;
+    for (long i = 0; i < m; i++)
+        keys[i] = ((uint64_t)e[i].u << 32) | (uint32_t)e[i].v;
+    int vbits = bits_for((uint64_t)n - 1);
+    /* only the low vbits of v and of u are ever non-zero */
+    for (long i = 0; i < m; i++)
+        keys[i] = ((keys[i] >> 32) << vbits) | (keys[i] & 0xffffffffu);
+    uint64_t *sorted = radix_sort_u64(keys, keys + m, m, 2 * vbits);
+    long k = 0;
+    for (long i = 0; i < m; i++) {
+        if (k > 0 && sorted[i] == sorted[i - 1])
+            continue;
+        e[k].u = (int)(sorted[i] >> vbits);
+        e[k].v = (int)(sorted[i] & ((1ull << vbits) - 1));
+        k++;
+    }
+    free(keys);
+
+    *n_out = n;
     *m_out = k;
     return 0;
 }
