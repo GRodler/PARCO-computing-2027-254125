@@ -223,3 +223,35 @@ Datasets (SNAP, put in `data/`): ca-HepTh, ego-Facebook (`facebook_combined.txt`
 ca-CondMat, ca-AstroPh, com-DBLP. Each configuration runs 1 warm-up + 10
 timed counts; speedup is relative to the median of the *sequential* binary.
 Threads: 1, 2, 4, 6, 8, 12, 16 on an 8-core / 16-thread Ryzen 9 5900HX.
+
+### Main results (`results/summary.csv`, `results/fig_*.png`)
+
+- All configurations return the SNAP triangle counts (checked against networkx too).
+- `dynamic,64` gives 11-13x counting speedup at 16 threads on four graphs (7.8x on
+  ego-Facebook); `static` and `guided` stop at 3-6x.
+- Cause: with the u < v orientation the low IDs own most forward edges. Splitting
+  the per-vertex work into T equal ID blocks predicts static's speedup
+  (5.9x predicted / 5.8x measured on ca-HepTh, 2.9x / 2.7x on com-DBLP).
+- Amdahl: counting is only 3-38% of the sequential run, so parallel counting
+  alone gives 1.05-1.47x end to end.
+
+## Tuning: `scripts/tune.py` (`results/tuning_*.csv`, `fig_tuning_*.png`)
+
+Each alternative is a flag of `triangles_par`, measured against the
+baseline with its extra preprocessing cost included (10 runs per config).
+
+| Experiment | Change | Result |
+|------------|--------|--------|
+| E1 preprocessing | `-c radix` (radix sort + dense ID table) | 2.5-3.3x faster preprocessing (clean was 66-75% of it) |
+| | `-l fast` (one fread + hand parser) | 1.2-1.35x alone; with radix 6.1-7.8x |
+| E2 counting | `-o degree` (low -> high degree) | 1.7-2.4x less counting time on 1 thread; static at 16 threads 3x faster on com-DBLP |
+| | `-k hybrid` (galloping when lengths differ > 16x) | 0-17% *slower*: lists are short, so the merge is already cheap (negative result) |
+| E3 chunk size | `dynamic,c`, c = 1..4096 | small chunks (4-64) best; 4096 up to 13x worse; degree order makes the schedule matter less |
+| E4 end to end | fast + radix, 16 threads, `dynamic,64` | **6.8-7.8x** over the sequential baseline with id order; degree order 4.9-6.9x: its order time (37.6 ms on com-DBLP) exceeds the counting saved by one count (2.1 ms), so it only pays off after ~18 counts on the same graph |
+
+Recommended configuration for a single count:
+`OMP_SCHEDULE=dynamic,64 ./triangles_par -l fast -c radix <file>`.
+
+Limitations: timings under 1 ms (small graphs at 16 threads) are noisy on a
+laptop with background load; the reports use medians and keep p90 to show
+the spread. Results are from one machine (8 cores, 1 NUMA node).
