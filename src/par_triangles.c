@@ -43,6 +43,7 @@ Edge*  read_edges_fast(FILE* f,long* num_edges );
 //Cleaning the Edges and building the CSR 
 int clean_edges(Edge *e, long num_edges, long *m_out, int *n_out);
 int clean_edges_radix(Edge *e, long num_edges, long *m_out, int *n_out);
+int degree_order(Edge *e, long m, int n);
 int build_csr(const Edge *e, long m, int n, CSR *g);
 void free_csr(CSR *g);
 
@@ -62,19 +63,21 @@ static const char *schedule_name(void);
  * Preprocessing time covers load + clean + CSR (each stage is also
  * printed on its own); counting time covers count_triangles only.
  *
- * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] <edge_list_file>
+ * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] [-o id|degree] <edge_list_file>
  *   -w  untimed warm-up counts before measuring (default 0)
  *   -r  timed counts (default 1); "counting time" is their median and
  *       every sample is printed on the "counting runs" line
  *   -c  cleaning variant: qsort (baseline) or radix (tuning)
  *   -l  loading variant: getline (baseline) or fast (tuning)
+ *   -o  orientation: id (u < v, baseline) or degree (low -> high degree)
  * Threads and schedule come from OMP_NUM_THREADS and OMP_SCHEDULE. */
 int main(int argc, char *argv[]){
     int warmups = 0, runs = 1, opt;
     const char *clean_name = "qsort", *load_name = "getline";
     Edge *(*load)(FILE *, long *) = read_edges;
+    int by_degree = 0;
     int (*clean)(Edge *, long, long *, int *) = clean_edges;
-    while ((opt = getopt(argc, argv, "w:r:c:l:")) != -1) {
+    while ((opt = getopt(argc, argv, "w:r:c:l:o:")) != -1) {
         switch (opt) {
         case 'w': warmups = atoi(optarg); break;
         case 'r': runs = atoi(optarg); break;
@@ -90,12 +93,17 @@ int main(int argc, char *argv[]){
             else goto usage;
             load_name = optarg;
             break;
+        case 'o':
+            if (strcmp(optarg, "id") == 0)          by_degree = 0;
+            else if (strcmp(optarg, "degree") == 0) by_degree = 1;
+            else goto usage;
+            break;
         default:  goto usage;
         }
     }
     if (optind != argc - 1 || warmups < 0 || runs < 1 || runs > MAX_RUNS) {
 usage:
-        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] <edge_list_file>\n",
+        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] [-o id|degree] <edge_list_file>\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -129,6 +137,14 @@ usage:
     }
 
     double t_clean = now_sec();
+
+    /* optional: relabel by degree before compressing */
+    if (by_degree && degree_order(edges, m, n) != 0) {
+        fprintf(stderr, "error: out of memory in degree_order\n");
+        free(edges);
+        return EXIT_FAILURE;
+    }
+    double t_order = now_sec();
 
     /* compress */
     CSR g;
@@ -167,10 +183,12 @@ usage:
     printf("schedule: %s\n", schedule_name());
     printf("load: %s\n", load_name);
     printf("clean: %s\n", clean_name);
+    printf("order: %s\n", by_degree ? "degree" : "id");
     printf("preprocessing time: %.6f s\n", t1 - t0);
     printf("load time: %.6f s\n", t_load - t0);
     printf("clean time: %.6f s\n", t_clean - t_load);
-    printf("csr time: %.6f s\n", t1 - t_clean);
+    printf("order time: %.6f s\n", t_order - t_clean);
+    printf("csr time: %.6f s\n", t1 - t_order);
     printf("counting runs:");
     for (int i = 0; i < runs; i++)
         printf(" %.6f", samples[i]);
@@ -653,6 +671,69 @@ int clean_edges_radix(Edge *e, long num_edges, long *m_out, int *n_out)
 
     *n_out = n;
     *m_out = k;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Degree ordering (tuning: -o degree)
+ *
+ * The baseline orients every edge from the smaller to the larger ID, so
+ * N+(u) holds the neighbours of u with a larger ID: vertex 0 keeps all
+ * its neighbours and the work piles up on low IDs (see the work profile
+ * in results/). Degree ordering relabels the vertices by increasing
+ * degree (ties by old ID) before orienting, so each edge points from its
+ * lower-degree to its higher-degree endpoint. Then
+ *   - every forward list is short: d+(u) <= sqrt(2m) (a vertex can only
+ *     point to vertices at least as big as itself), so hubs are cheap;
+ *   - the total merge work sum (d+(u) + d+(v)) drops;
+ *   - the per-vertex work is flatter, which helps every schedule.
+ * The cost is one extra relabel + radix sort in preprocessing, which is
+ * timed and printed separately ("order time").
+ *
+ * Input/output: same contract as clean_edges' output (0 <= u < v < n,
+ * sorted by (u, v), no duplicates), with the new labels.
+ * Returns 0 on success, -1 on allocation failure.
+ * ------------------------------------------------------------------- */
+int degree_order(Edge *e, long m, int n)
+{
+    if (m == 0)
+        return 0;
+    long *deg = calloc((size_t)n, sizeof *deg);
+    uint64_t *keys = malloc(2 * ((size_t)m > (size_t)n ? (size_t)m : (size_t)n)
+                            * sizeof *keys);
+    int *rank = malloc((size_t)n * sizeof *rank);
+    if (deg == NULL || keys == NULL || rank == NULL) {
+        free(deg); free(keys); free(rank);
+        return -1;
+    }
+    for (long i = 0; i < m; i++) {
+        deg[e[i].u]++;
+        deg[e[i].v]++;
+    }
+
+    /* sort vertices by (degree, id): key = degree << idbits | id */
+    int idbits = bits_for((uint64_t)n - 1);
+    long maxdeg = 0;
+    for (int u = 0; u < n; u++)
+        if (deg[u] > maxdeg) maxdeg = deg[u];
+    for (int u = 0; u < n; u++)
+        keys[u] = ((uint64_t)deg[u] << idbits) | (uint64_t)u;
+    uint64_t *sorted = radix_sort_u64(keys, keys + n, n,
+                                      idbits + bits_for((uint64_t)maxdeg));
+    for (int r = 0; r < n; r++)
+        rank[sorted[r] & ((1ull << idbits) - 1)] = r;
+
+    /* relabel, orient low rank -> high rank, sort again by (u, v) */
+    for (long i = 0; i < m; i++) {
+        uint64_t a = (uint64_t)rank[e[i].u], b = (uint64_t)rank[e[i].v];
+        keys[i] = a < b ? (a << idbits) | b : (b << idbits) | a;
+    }
+    sorted = radix_sort_u64(keys, keys + m, m, 2 * idbits);
+    for (long i = 0; i < m; i++) {
+        e[i].u = (int)(sorted[i] >> idbits);
+        e[i].v = (int)(sorted[i] & ((1ull << idbits) - 1));
+    }
+    free(deg); free(keys); free(rank);
     return 0;
 }
 
