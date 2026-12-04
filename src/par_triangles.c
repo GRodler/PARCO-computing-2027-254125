@@ -49,7 +49,9 @@ void free_csr(CSR *g);
 
 //Counting triangles
 long long intersect(const int *a, int na, const int *b, int nb);
-long long count_triangles(const CSR *g);
+long long intersect_hybrid(const int *a, int na, const int *b, int nb);
+enum kernel { KERNEL_MERGE, KERNEL_HYBRID };
+long long count_triangles(const CSR *g, enum kernel kernel);
 
 
 //Timing
@@ -63,21 +65,24 @@ static const char *schedule_name(void);
  * Preprocessing time covers load + clean + CSR (each stage is also
  * printed on its own); counting time covers count_triangles only.
  *
- * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] [-o id|degree] <edge_list_file>
+ * usage: triangles_par [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast]
+ *                      [-o id|degree] [-k merge|hybrid] <edge_list_file>
  *   -w  untimed warm-up counts before measuring (default 0)
  *   -r  timed counts (default 1); "counting time" is their median and
  *       every sample is printed on the "counting runs" line
  *   -c  cleaning variant: qsort (baseline) or radix (tuning)
  *   -l  loading variant: getline (baseline) or fast (tuning)
  *   -o  orientation: id (u < v, baseline) or degree (low -> high degree)
+ *   -k  intersection: merge (baseline) or hybrid (merge / galloping)
  * Threads and schedule come from OMP_NUM_THREADS and OMP_SCHEDULE. */
 int main(int argc, char *argv[]){
     int warmups = 0, runs = 1, opt;
     const char *clean_name = "qsort", *load_name = "getline";
     Edge *(*load)(FILE *, long *) = read_edges;
     int by_degree = 0;
+    enum kernel kernel = KERNEL_MERGE;
     int (*clean)(Edge *, long, long *, int *) = clean_edges;
-    while ((opt = getopt(argc, argv, "w:r:c:l:o:")) != -1) {
+    while ((opt = getopt(argc, argv, "w:r:c:l:o:k:")) != -1) {
         switch (opt) {
         case 'w': warmups = atoi(optarg); break;
         case 'r': runs = atoi(optarg); break;
@@ -98,12 +103,18 @@ int main(int argc, char *argv[]){
             else if (strcmp(optarg, "degree") == 0) by_degree = 1;
             else goto usage;
             break;
+        case 'k':
+            if (strcmp(optarg, "merge") == 0)       kernel = KERNEL_MERGE;
+            else if (strcmp(optarg, "hybrid") == 0) kernel = KERNEL_HYBRID;
+            else goto usage;
+            break;
         default:  goto usage;
         }
     }
     if (optind != argc - 1 || warmups < 0 || runs < 1 || runs > MAX_RUNS) {
 usage:
-        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast] [-o id|degree] <edge_list_file>\n",
+        fprintf(stderr, "usage: %s [-w warmups] [-r runs] [-c qsort|radix] [-l getline|fast]\n"
+                        "       [-o id|degree] [-k merge|hybrid] <edge_list_file>\n",
                 argv[0]);
         return EXIT_FAILURE;
     }
@@ -163,7 +174,7 @@ usage:
     double samples[MAX_RUNS];
     for (int i = 0; i < warmups + runs; i++) {
         double s0 = now_sec();
-        long long t = count_triangles(&g);
+        long long t = count_triangles(&g, kernel);
         double s1 = now_sec();
         if (triangles >= 0 && t != triangles) {
             fprintf(stderr, "error: run %d counted %lld, expected %lld\n",
@@ -184,6 +195,7 @@ usage:
     printf("load: %s\n", load_name);
     printf("clean: %s\n", clean_name);
     printf("order: %s\n", by_degree ? "degree" : "id");
+    printf("kernel: %s\n", kernel == KERNEL_HYBRID ? "hybrid" : "merge");
     printf("preprocessing time: %.6f s\n", t1 - t0);
     printf("load time: %.6f s\n", t_load - t0);
     printf("clean time: %.6f s\n", t_clean - t_load);
@@ -271,10 +283,58 @@ long long intersect(const int *a, int na, const int *b, int nb){
  *    OMP_SCHEDULE (e.g. "static", "dynamic,64", "guided") without
  *    recompiling; reduction(+:total) gives each thread a private counter
  *    that is summed once at the end (no atomics in the hot loop). */
-long long count_triangles(const CSR *g){
+/* Intersection, hybrid variant (tuning: -k hybrid).
+ * The merge costs O(|a| + |b|): when one list is much longer than the
+ * other (a low-degree vertex next to a hub) most of those steps only
+ * skip elements of the long list. Then it is cheaper to look up each
+ * element of the short list in the long one with a galloping
+ * (exponential + binary) search, O(|small| * log |large|). Since the
+ * short list is sorted, each search starts where the previous one
+ * ended. HYBRID_RATIO is the length ratio where the switch happens. */
+#define HYBRID_RATIO 16
+
+static long long intersect_gallop(const int *s, int ns, const int *l, int nl)
+{
+    long long count = 0;
+    int lo = 0;
+    for (int i = 0; i < ns && lo < nl; i++) {
+        int x = s[i];
+        /* gallop: find a window (lo, hi] with l[hi] >= x */
+        int step = 1, hi = lo;
+        while (hi < nl && l[hi] < x) {
+            lo = hi + 1;
+            hi += step;
+            step *= 2;
+        }
+        if (hi > nl)
+            hi = nl;
+        /* binary search for the first element >= x in [lo, hi) */
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (l[mid] < x) lo = mid + 1; else hi = mid;
+        }
+        if (lo < nl && l[lo] == x) {
+            count++;
+            lo++;
+        }
+    }
+    return count;
+}
+
+long long intersect_hybrid(const int *a, int na, const int *b, int nb)
+{
+    if ((long)na * HYBRID_RATIO < nb)
+        return intersect_gallop(a, na, b, nb);
+    if ((long)nb * HYBRID_RATIO < na)
+        return intersect_gallop(b, nb, a, na);
+    return intersect(a, na, b, nb);
+}
+
+long long count_triangles(const CSR *g, enum kernel kernel){
         const long *row_ptr = g->row_ptr;
         const int  *col     = g->col;
         const int   n       = g->n;
+        const int   hybrid  = (kernel == KERNEL_HYBRID);
         long long total = 0;
         #pragma omp parallel for schedule(runtime) reduction(+:total)
         for(int u = 0 ; u < n ; u++){ // iterating over the vertices
@@ -282,10 +342,13 @@ long long count_triangles(const CSR *g){
             const int  du = (int)(row_ptr[u+1]-row_ptr[u]);
             for(long k = row_ptr[u]; k < row_ptr[u+1]; k++){ // iterating over edges
                 int v = col[k];
+                const int *nv = &col[row_ptr[v]];
+                const int  dv = (int)(row_ptr[v+1]-row_ptr[v]);
                 //counting the triangles closed by edge (u, v)
-                //(a single degree is < n, so it fits in an int)
-                total += intersect(nu, du,
-                                   &col[row_ptr[v]],(int)(row_ptr[v+1]-row_ptr[v]));
+                //(a single degree is < n, so it fits in an int;
+                // the branch on hybrid is the same for every edge)
+                total += hybrid ? intersect_hybrid(nu, du, nv, dv)
+                                : intersect(nu, du, nv, dv);
             }
         }
         return total;
