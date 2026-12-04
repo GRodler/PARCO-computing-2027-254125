@@ -12,9 +12,14 @@ For each graph:
     (the length of the longest list count_triangles intersects);
   * the triangle count from ./triangles, checked against networkx
     (sum(nx.triangles(G).values()) // 3) unless --no-networkx is given;
-  * the degree distribution, saved for the CCDF plot.
+  * the degree distribution, saved for the CCDF plot;
+  * the work profile: per-vertex cost of the merge kernel,
+    w(u) = sum over v in N+(u) of d+(u) + d+(v), and how it falls on
+    T equal blocks of vertex IDs (what schedule(static) hands out).
+    max/mean block work predicts static's speedup: T / (max/mean).
 
-Outputs: results/datasets.csv and results/degree_ccdf.csv
+Outputs: results/datasets.csv, results/degree_ccdf.csv,
+         results/work_profile.csv
 Usage:   python scripts/dataset_stats.py [--data data] [--no-networkx]
 """
 import argparse
@@ -72,6 +77,13 @@ def stats_for(path, label, use_nx):
         "merge_work": int((fwd[inv[:, 0]] + fwd[inv[:, 1]]).sum()),
         "triangles": tri_c, "c_preprocessing_s": pre_t,
     }
+    w = np.bincount(inv[:, 0], weights=fwd[inv[:, 0]] + fwd[inv[:, 1]], minlength=n)
+    for t in (2, 4, 8, 16):
+        blocks = np.array([b.sum() for b in np.array_split(w, t)])
+        row[f"static_pred_speedup_{t}"] = t / (blocks.max() / blocks.mean())
+    cum = np.concatenate(([0.0], np.cumsum(w) / w.sum()))
+    at = np.linspace(0, n, 201).round().astype(int)
+    profile = pd.DataFrame({"graph": label, "vertex_fraction": at / n, "work_fraction": cum[at]})
     if use_nx:
         g = nx.Graph()
         g.add_edges_from(inv.tolist())
@@ -83,7 +95,7 @@ def stats_for(path, label, use_nx):
     values, counts = np.unique(deg, return_counts=True)
     ccdf = pd.DataFrame({"graph": label, "degree": values,
                          "ccdf": 1.0 - np.concatenate(([0], np.cumsum(counts)[:-1])) / n})
-    return row, ccdf
+    return row, ccdf, profile
 
 
 def main():
@@ -96,22 +108,24 @@ def main():
     out = Path(opts.out)
     out.mkdir(exist_ok=True)
 
-    rows, ccdfs = [], []
+    rows, ccdfs, profiles = [], [], []
     for fname, label in DATASETS.items():
         path = Path(opts.data) / fname
         if not path.exists():
             print(f"skip {label}: {path} not found")
             continue
         print(f"{label} ...", flush=True)
-        row, ccdf = stats_for(path, label, not opts.no_networkx)
+        row, ccdf, profile = stats_for(path, label, not opts.no_networkx)
         rows.append(row)
         ccdfs.append(ccdf)
+        profiles.append(profile)
 
     df = pd.DataFrame(rows)
     df.to_csv(out / "datasets.csv", index=False)
     pd.concat(ccdfs).to_csv(out / "degree_ccdf.csv", index=False)
+    pd.concat(profiles).to_csv(out / "work_profile.csv", index=False)
     cols = ["graph", "nodes", "edges", "deg_mean", "deg_max", "deg_cv",
-            "fwd_deg_max", "triangles"] + (["match"] if "match" in df else [])
+            "fwd_deg_max", "static_pred_speedup_16", "triangles"] + (["match"] if "match" in df else [])
     with pd.option_context("display.width", 140, "display.precision", 2):
         print(df[cols].to_string(index=False))
     if "match" in df and not df["match"].all():
